@@ -102,6 +102,11 @@ STEP = jnp.array(
     dtype=jnp.int8,
 )
 
+# sj-v4: move action -> heading offset into STEP. turn_left adds 1 to the heading, so the agent's own left is
+# heading + 1 and its right heading + 3. Indices are the Actions values (left 2, right 3, up 4, down 5); every
+# other action has 0 and is masked out by agent_move.
+MOVE_REL = jnp.array([0, 0, 1, 3, 0, 2, 0, 0, 0, 0], dtype=jnp.int8)
+
 STEP_MOVE = jnp.array(
     [
         [0, 0, 0],
@@ -518,8 +523,11 @@ class Clean_up(MultiAgentEnv):
                 jnp.rot90(grid, k=1, axes=(0, 1)),
                 grid,
             )
+            # sj-v4: heading 0 needs the half turn and heading 2 none, so the agent always sits at view row
+            # OBS_SIZE-2 (column OBS_SIZE//2) facing view-up, for every heading (sj-v3 flipped the view
+            # by 180 degrees for headings 0 and 2: agent at row 1 facing view-down).
             grid = jnp.where(
-                agent_loc[2] == 2,
+                agent_loc[2] == 0,
                 jnp.rot90(grid, k=2, axes=(0, 1)),
                 grid,
             )
@@ -1101,7 +1109,11 @@ class Clean_up(MultiAgentEnv):
             all_new_locs = jax.vmap(lambda p, a: jnp.int16(p + ROTATIONS[a]) % jnp.array([self.GRID_SIZE_ROW + 1, self.GRID_SIZE_COL + 1, 4], dtype=jnp.int16))(p=state.agent_locs, a=actions).squeeze()
 
             agent_move = (actions == Actions.up) | (actions == Actions.down) | (actions == Actions.right) | (actions == Actions.left)
-            all_new_locs = jax.vmap(lambda m, n, p: jnp.where(m, n + STEP_MOVE[p], n))(m=agent_move, n=all_new_locs, p=actions)
+            # sj-v4: moves are relative to the heading, as in Melting Pot (moveRel): up = forward, down =
+            # backward, left / right = step to the agent's own left / right. (sj-v3 moved in fixed map
+            # directions, STEP_MOVE, while the view turned with the heading.) Movers never turn in the
+            # same step, so n[2] is the heading the agent had when it chose the move.
+            all_new_locs = jax.vmap(lambda m, n, p: jnp.where(m, n + STEP[(n[2] + MOVE_REL[p]) % 4], n))(m=agent_move, n=all_new_locs, p=actions)
             
             all_new_locs = jax.vmap(
                 jnp.clip,
