@@ -113,6 +113,10 @@ STEP_MOVE = jnp.array(
     dtype=jnp.int8,
 )
 
+# heading_relative: each move action as a turn of the heading, in STEP's order (turn right = +1):
+# forward (0), step_right (+1), backward (+2), step_left (+3). At heading 0 this is exactly STEP_MOVE.
+MOVE_HEADING_OFFSET = jnp.array([0, 0, 3, 1, 0, 2, 0, 0], dtype=jnp.int16)
+
 
 # ------------------------------------------------------------------------
 # For partial-mining logic, we keep a big array listing which agents
@@ -428,7 +432,11 @@ class CoopMining(MultiAgentEnv):
             cnn=True,
             jit=True,
             view_config=ViewConfig(forward=9, backward=1, left=5, right=5),
+            # True: moves are relative to the agent's heading and the view always shows the agent at
+            # the same spot facing the top of it (as in Melting Pot). False: the original behaviour.
+            heading_relative: bool = True,
     ):
+        self.heading_relative = heading_relative
         super().__init__(num_agents=num_agents)
         self.inequity_aversion = inequity_aversion
         self.inequity_aversion_target_agents = inequity_aversion_target_agents
@@ -468,6 +476,9 @@ class CoopMining(MultiAgentEnv):
         self._agent_colors = jnp.array(generate_agent_colors(num_agents), dtype=jnp.uint8)
 
         self.OBS_SIZE = view_config.forward + view_config.backward + 1
+        if heading_relative and (view_config.forward + view_config.backward
+                                 != view_config.left + view_config.right):
+            raise ValueError("heading_relative needs a square view: forward + backward == left + right")
         self.PADDING = self.OBS_SIZE - 1
         self.interact_threshold = 0
 
@@ -630,7 +641,13 @@ class CoopMining(MultiAgentEnv):
 
         # 2) Calculate new positions
         old_rc = state.agent_locs[:, :2]  # (N, 2)
-        offsets = STEP_MOVE[actions][:, :2]  # (N, 2), ignoring orientation in last dimension if zero
+        if self.heading_relative:
+            # moves relative to the agent's heading before this step (a move never turns)
+            is_move = (actions >= Actions.step_left) & (actions <= Actions.backward)
+            rel = STEP[(state.agent_locs[:, 2] + MOVE_HEADING_OFFSET[actions]) % 4][:, :2]
+            offsets = jnp.where(is_move[:, None], rel, jnp.zeros_like(rel))
+        else:
+            offsets = STEP_MOVE[actions][:, :2]  # (N, 2), ignoring orientation in last dimension if zero
         new_rc = old_rc + offsets  # (N, 2)
 
         # 3) Clip to grid bounds
@@ -1035,9 +1052,19 @@ class CoopMining(MultiAgentEnv):
             # We want to shift by PADDING to accommodate the pad, then
             # move to the top-left corner s.t. the agent’s center is inside the slice
             # A simple approach: center the slice on the agent’s row/col:
-            row, col, _ = agent_loc
-            row = row + self.PADDING - (self.OBS_SIZE // 2)
-            col = col + self.PADDING - (self.OBS_SIZE // 2)
+            row, col, orient = agent_loc
+            if self.heading_relative:
+                # place the agent so that, after rotate_grid, it sits view_config.forward rows from
+                # the top and view_config.left columns from the left (9 ahead, 1 behind, 5 each side by
+                # default, as the render masks and Melting Pot have it); the original crop is centred.
+                vc = self.view_config
+                ar = jnp.array([vc.forward, vc.left, vc.backward, vc.right])[orient]
+                ac = jnp.array([vc.left, vc.backward, vc.right, vc.forward])[orient]
+                row = row + self.PADDING - ar
+                col = col + self.PADDING - ac
+            else:
+                row = row + self.PADDING - (self.OBS_SIZE // 2)
+                col = col + self.PADDING - (self.OBS_SIZE // 2)
             return jnp.array([row, col], dtype=jnp.int32)
 
         agent_positions = jax.vmap(get_obs_point)(state.agent_locs)  # (num_agents, 2)
