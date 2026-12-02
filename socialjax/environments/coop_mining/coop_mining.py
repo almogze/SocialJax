@@ -435,8 +435,13 @@ class CoopMining(MultiAgentEnv):
             # True: moves are relative to the agent's heading and the view always shows the agent at
             # the same spot facing the top of it (as in Melting Pot). False: the original behaviour.
             heading_relative: bool = True,
+            # True: a completed gold pays reward_gold to EVERY agent of the pair, as Melting Pot's coop_mining does
+            # and as this env's README and paper describe ("+8 to each participant"). False (default): only the
+            # agent whose hit completes the pair is paid, the behaviour of every earlier run.
+            gold_reward_all_miners: bool = False,
     ):
         self.heading_relative = heading_relative
+        self.gold_reward_all_miners = bool(gold_reward_all_miners)
         super().__init__(num_agents=num_agents)
         self.inequity_aversion = inequity_aversion
         self.inequity_aversion_target_agents = inequity_aversion_target_agents
@@ -872,6 +877,9 @@ class CoopMining(MultiAgentEnv):
             revert = (distinct_count > self.min_gold_miners) & mining_gold
             partial = (distinct_count > 0) & (distinct_count < self.min_gold_miners) & mining_gold
 
+            # The pair that completes the gold (read before the registry is cleared below).
+            pair_miners = new_miners
+
             # Clear the miner registry once a cell resolves (finalize or revert), so a
             # future regrowth doesn't inherit stale miner IDs from this round.
             new_miners = jnp.where(
@@ -910,7 +918,13 @@ class CoopMining(MultiAgentEnv):
             # Store final results for this agent
             new_positions = positions.at[agent_idx].set(pos)
             new_iron_rewards = iron_rewards.at[agent_idx].set(r_iron)
-            new_gold_rewards = gold_rewards.at[agent_idx].set(r_gold)
+            if self.gold_reward_all_miners:
+                # Melting Pot rule: every miner of the completing pair gets reward_gold. Rewards are added, not
+                # set, so a pair member processed earlier or later in this scan keeps (or gets) its share.
+                pay_ids = jnp.where(finalize & (pair_miners >= 0), pair_miners, self.num_agents)
+                new_gold_rewards = gold_rewards.at[pay_ids].add(self.gold_reward, mode="drop")
+            else:
+                new_gold_rewards = gold_rewards.at[agent_idx].set(r_gold)
 
             return (new_grid, new_ore_miners, new_partial_cd,
                     new_positions, new_iron_rewards, new_gold_rewards), None
