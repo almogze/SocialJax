@@ -439,9 +439,15 @@ class CoopMining(MultiAgentEnv):
             # and as this env's README and paper describe ("+8 to each participant"). False (default): only the
             # agent whose hit completes the pair is paid, the behaviour of every earlier run.
             gold_reward_all_miners: bool = False,
+            # True: append one observation channel (last index) that marks the cells of every mining beam fired on
+            # the last step, from the cell in front of the miner up to and including the cell it struck (or up to
+            # mining_range / the first wall when it struck nothing), as Melting Pot draws its `beamMine` hit layer.
+            # The other channels are unchanged. False (default): the observation of every earlier run.
+            show_mine_beam: bool = False,
     ):
         self.heading_relative = heading_relative
         self.gold_reward_all_miners = bool(gold_reward_all_miners)
+        self.show_mine_beam = bool(show_mine_beam)
         super().__init__(num_agents=num_agents)
         self.inequity_aversion = inequity_aversion
         self.inequity_aversion_target_agents = inequity_aversion_target_agents
@@ -1034,6 +1040,34 @@ class CoopMining(MultiAgentEnv):
         final_obs = jnp.concatenate([item_oh, me, other, angle_oh], axis=-1)  # (A, H, W, final_depth)
         return final_obs
 
+    def _mine_beam_grid(self, state: State) -> jnp.ndarray:
+        """(R, C) int8 map of the mining beams fired on the last step (show_mine_beam).
+
+        A beam covers the cells 1..d in front of a miner (its heading is unchanged by mining), where d is the
+        distance to the ore it struck (`last_mined_positions`), or mining_range when it struck nothing; it never
+        covers a wall or anything behind one. Walls do not change, so the current grid gives the same stops as the
+        grid at firing time; ore struck by the beam is always its last cell.
+        """
+        rows, cols = state.grid.shape
+        mined = state.actions_last_step == Actions.mine  # (N,)
+        locs = state.agent_locs
+        hit = state.last_mined_positions  # (N, 2), -1 when nothing struck
+        has_hit = hit[:, 0] >= 0
+        hit_d = jnp.maximum(jnp.abs(hit[:, 0] - locs[:, 0]), jnp.abs(hit[:, 1] - locs[:, 1]))
+        reach = jnp.where(has_hit, hit_d, self.mining_range)  # (N,)
+        ks = jnp.arange(1, self.mining_range + 1)  # (K,)
+        step = STEP[locs[:, 2]][:, :2]  # (N, 2)
+        cells = locs[:, None, :2] + ks[None, :, None] * step[:, None, :]  # (N, K, 2)
+        inb = (cells[..., 0] >= 0) & (cells[..., 0] < rows) & (cells[..., 1] >= 0) & (cells[..., 1] < cols)
+        rr = jnp.clip(cells[..., 0], 0, rows - 1)
+        cc = jnp.clip(cells[..., 1], 0, cols - 1)
+        blocked = (~inb) | (state.grid[rr, cc] == Items.wall)
+        blocked = jnp.cumsum(blocked, axis=1) > 0  # a wall stops the beam for every later cell
+        on = mined[:, None] & (ks[None, :] <= reach[:, None]) & ~blocked  # (N, K)
+        beam = jnp.zeros((rows, cols), dtype=jnp.int32)
+        beam = beam.at[rr.reshape(-1), cc.reshape(-1)].max(on.reshape(-1).astype(jnp.int32))
+        return beam.astype(jnp.int8)
+
     def _get_obs(self, state: State) -> jnp.ndarray:
         """
         A new observation function that:
@@ -1152,6 +1186,21 @@ class CoopMining(MultiAgentEnv):
             patches_1hot,
             angles
         )
+
+        if self.show_mine_beam:
+            # The beam layer is cropped and rotated exactly as the item layer, then appended as the last channel.
+            padded_beam = jnp.pad(
+                self._mine_beam_grid(state),
+                pad_width=((self.PADDING, self.PADDING), (self.PADDING, self.PADDING)),
+                constant_values=0
+            )
+            local_beam = jax.vmap(
+                lambda pos2d: jax.lax.dynamic_slice(padded_beam, (pos2d[0], pos2d[1]),
+                                                    (self.OBS_SIZE, self.OBS_SIZE))
+            )(agent_positions)
+            rotated_beam = jax.vmap(rotate_for_agent)(state.agent_locs, local_beam)
+            final_obs = jnp.concatenate(
+                [final_obs, rotated_beam[..., None].astype(final_obs.dtype)], axis=-1)
 
         return final_obs
 
